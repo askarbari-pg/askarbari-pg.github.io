@@ -257,7 +257,7 @@ var APP_VERSION_CODE = 9999; // ওয়েব সংস্করণে APK আ
 var APP_VERSION_NAME = "1.8.1";
 // ইনস্টল করা APK-এর আসল নাম (নতুন নেটিভে থাকে) — না থাকলে ধ্রুবকটাই
 function nativeVerName(){ try { if (window.AndroidBridge && AndroidBridge.getAppVersionName) { var n = AndroidBridge.getAppVersionName(); if (n) return n; } } catch(e){} return APP_VERSION_NAME; }
-var UI_VERSION = 19; // এই ইন্টারফেসের সংস্করণ (অটো-আপডেট চেকে ব্যবহৃত)
+var UI_VERSION = 20; // এই ইন্টারফেসের সংস্করণ (অটো-আপডেট চেকে ব্যবহৃত)
 
 var DEFAULT_API_URL = "https://script.google.com/macros/s/AKfycbwLeuHNxJhiileh1lmWGSMD_Ob1jrzFmPQB__66rO_iDDm5rKSqID3gcOLwwyQ8vVjV/exec";
 function apiUrl(){ return localStorage.getItem("pg_api_url") || DEFAULT_API_URL; }
@@ -354,6 +354,7 @@ function demoLoad(){
   if (!demoDb.committee) demoDb.committee = JSON.parse(JSON.stringify(window.SEED_DATA.committee));
   if (!demoDb.notices) demoDb.notices = [];
   if (!demoDb.elections) demoDb.elections = [];
+  if (!demoDb.paySubs) demoDb.paySubs = [];
   return demoDb;
 }
 function demoSave(){ localStorage.setItem("pg_demo_db", JSON.stringify(demoDb)); }
@@ -386,7 +387,7 @@ async function demoApi(action, p){
     if (!person) throw new Error("ইউজারনেইম পাওয়া যায়নি");
     return { role:"member", username: person.username, personId: person.id, memberIds: person.memberIds.slice() };
   }
-  if (action === "getData"){ recomputeMemberTotals(db); var gout = JSON.parse(JSON.stringify(db)); gout.allDeposits = gout.deposits; gout.elections = demoElections(db); return gout; }
+  if (action === "getData"){ recomputeMemberTotals(db); var gout = JSON.parse(JSON.stringify(db)); gout.allDeposits = gout.deposits; gout.elections = demoElections(db); gout.paySubs = (db.paySubs || []).filter(function(s){ return S.role === "admin" || s.personId === S.personId; }).sort(function(a, b){ return a.id < b.id ? 1 : -1; }); return gout; }
   if (action === "addDeposit"){
     var m = db.members.find(function(x){ return x.id === p.memberId; });
     if (!m) throw new Error("সদস্য পাওয়া যায়নি");
@@ -507,6 +508,32 @@ async function demoApi(action, p){
     });
     ce.turnout.push(S.personId);
     return done({ message: "আপনার ভোট গ্রহণ করা হয়েছে। ধন্যবাদ!" });
+  }
+  if (action === "submitPayment"){
+    db.paySubs = db.paySubs || [];
+    var trx = String(p.trxId || "").trim().toUpperCase().replace(/\s+/g, "");
+    if (trx.length < 4) throw new Error("TrxID / রেফারেন্স নম্বর দিন।");
+    if (db.paySubs.some(function(s){ return String(s.trxId).toUpperCase() === trx && s.status !== "rejected"; })) throw new Error("এই TrxID ইতিমধ্যে জমা দেওয়া হয়েছে। একই পেমেন্ট দুবার জমা দেওয়া যাবে না।");
+    if ((db.deposits || []).some(function(d){ return String(d.receipt || "").trim().toUpperCase() === trx; })) throw new Error("এই TrxID দিয়ে ইতিমধ্যে একটি জমা এন্ট্রি হয়েছে।");
+    var pm = db.members.find(function(x){ return x.id === p.memberId; });
+    if (!pm) throw new Error("সদস্য হিসাব পাওয়া যায়নি।");
+    var pp = (db.persons || []).find(function(x){ return x.id === S.personId; });
+    var sub = { id: nextId(db.paySubs, "PAY"), personId: S.personId, memberId: pm.id, memberName: pm.name, personName: pp ? pp.name : "", method: p.method || "", senderNo: p.senderNo || "", trxId: trx, amount: +p.amount || 0, month: p.month || "", note: p.note || "", shotUrl: "", status: "pending", createdAt: todayStr(), decidedAt: "", depositId: "" };
+    db.paySubs.push(sub);
+    return done({ id: sub.id, message: "আপনার পেমেন্টের তথ্য জমা হয়েছে। অ্যাডমিন যাচাই করে অনুমোদন দিলে জমা হিসেবে উঠবে।" });
+  }
+  if (action === "approvePaySub"){
+    var sb = (db.paySubs || []).find(function(x){ return x.id === p.id; });
+    if (!sb || sb.status !== "pending") throw new Error("এই আবেদনটি ইতিমধ্যে নিষ্পত্তি হয়েছে।");
+    var rr = await demoApi("addDeposit", { memberId: sb.memberId, amount: sb.amount, month: sb.month, method: sb.method, receipt: sb.trxId, note: "অ্যাপে পেমেন্ট আবেদন " + sb.id + " থেকে অনুমোদিত" });
+    sb.status = "approved"; sb.decidedAt = todayStr(); sb.depositId = rr.deposit.id;
+    return done({ depositId: rr.deposit.id });
+  }
+  if (action === "rejectPaySub"){
+    var sb2 = (db.paySubs || []).find(function(x){ return x.id === p.id; });
+    if (!sb2 || sb2.status !== "pending") throw new Error("এই আবেদনটি ইতিমধ্যে নিষ্পত্তি হয়েছে।");
+    sb2.status = "rejected"; sb2.decidedAt = todayStr();
+    return done({});
   }
   if (action === "setPaymentInfo"){ db.settings.paymentInfo = p.text || ""; return done({}); }
   if (action === "setDocuments"){ db.settings.documents = Array.isArray(p.documents) ? p.documents : []; return done({}); }
@@ -697,7 +724,7 @@ function render(){
   TABS.forEach(function(t){ var b = $("nav-"+t.id); if (b) b.className = (S.tab === t.id ? "on" : ""); });
   var html = "";
   if (S.tab === "account") html = vMyAccount();
-  else if (S.tab === "dashboard") html = (S.sub === "members") ? vAllMembers() : (S.sub === "history") ? vDepositHistory() : (S.sub === "month") ? vMonthDetail() : (S.sub === "income") ? vIncomeDetail() : (S.sub === "expense") ? vExpenseDetail() : (S.sub === "vote") ? vVotePage() : (S.sub === "invoices") ? vInvoices() : vDashboard();
+  else if (S.tab === "dashboard") html = (S.sub === "members") ? vAllMembers() : (S.sub === "history") ? vDepositHistory() : (S.sub === "month") ? vMonthDetail() : (S.sub === "income") ? vIncomeDetail() : (S.sub === "expense") ? vExpenseDetail() : (S.sub === "vote") ? vVotePage() : (S.sub === "pay") ? vPayPage() : (S.sub === "invoices") ? vInvoices() : vDashboard();
   else if (S.tab === "project") html = vProject();
   else if (S.tab === "porichalona") html = vPorichalona();
   $("content").innerHTML = html;
@@ -836,6 +863,7 @@ function vDashboard(){
   var payInfo = (S.data.settings && S.data.settings.paymentInfo) || "";
   h += '<div class="card"><h3><span class="ic">💳</span>পেমেন্ট মেথড</h3>'
     + (payInfo ? '<div style="white-space:pre-line; font-size:15px; line-height:1.7">'+esc(payInfo)+'</div>' : '<p class="muted">অ্যাডমিন এখনো পেমেন্টের তথ্য যোগ করেননি।</p>')
+    + '<div style="height:10px"></div><button class="btn btn-primary" style="width:100%" onclick="goSub(\'pay\')">✅ পেমেন্ট করেছি — তথ্য জমা দিন</button>'
     + '</div>';
   if (isAdmin()) h += vAdminPanel();
   return h + '</div>';
@@ -1376,10 +1404,98 @@ function updateActionStatus(id, st){
 }
 
 /* ================= অ্যাডমিন প্যানেল ================= */
+/* ---------- পেমেন্ট আবেদন (সদস্য জমা → অ্যাডমিন অনুমোদন) ---------- */
+var PAY_METHODS = ["বিকাশ", "রকেট", "নগদ", "সেলফিন", "ইসলামী ব্যাংক", "ডাচ্-বাংলা ব্যাংক", "ব্যাংক (অন্যান্য)", "ক্যাশ", "অন্যান্য"];
+var payShotData = "";
+function paySubs(){ return (S.data && S.data.paySubs) || []; }
+function payStatusHtml(st){
+  if (st === "approved") return '<span style="color:var(--green); font-weight:700">অনুমোদিত</span>';
+  if (st === "rejected") return '<span style="color:#b3261e; font-weight:700">বাতিল</span>';
+  return '<span style="color:#9a7b00; font-weight:700">অপেক্ষমাণ</span>';
+}
+function paySubRow(s){
+  return '<div class="rowline"><span><b>'+esc(s.memberName || "")+'</b> <span class="muted">('+esc(s.memberId)+')</span><br><span class="muted">'+esc(s.method)+' · '+esc(s.month || "")+' · '+esc(fmtDate(s.createdAt))+'<br>TrxID: '+esc(s.trxId)+' · প্রেরক: '+esc(s.senderNo)+(s.note ? '<br>নোট: '+esc(s.note) : '')+(s.shotUrl ? '<br><a href="'+esc(s.shotUrl)+'" target="_blank" rel="noopener">📷 স্ক্রিনশট দেখুন</a>' : '')+'</span></span><span style="text-align:right; white-space:nowrap"><b>'+fmt(s.amount)+'</b><br>'+payStatusHtml(s.status)+'</span></div>';
+}
+function vPayPage(){
+  var h = '<div class="anim"><div class="backbar"><button onclick="goSub(null)">← ফিরুন</button><b>💳 পেমেন্ট জমা দিন</b></div>';
+  var payInfo = (S.data.settings && S.data.settings.paymentInfo) || "";
+  h += '<div class="card"><h3><span class="ic">💳</span>পেমেন্ট মেথড</h3>'
+    + (payInfo ? '<div style="white-space:pre-line; font-size:15px; line-height:1.7">'+esc(payInfo)+'</div>' : '<p class="muted">অ্যাডমিন এখনো পেমেন্টের তথ্য যোগ করেননি।</p>')
+    + '<p class="muted" style="margin:10px 0 0">ওপরের যেকোনো মাধ্যমে পেমেন্ট করে নিচের ফর্মে তথ্য জমা দিন। অ্যাডমিন যাচাই করে অনুমোদন দিলে তা জমা হিসেবে উঠবে। <b>সতর্কতা:</b> পিন/পাসওয়ার্ড কখনো এই অ্যাপে দেবেন না — পেমেন্ট নিজের বিকাশ/ব্যাংক অ্যাপেই করুন।</p></div>';
+  var mine = myAccounts();
+  h += '<div class="card"><h3><span class="ic">🧾</span>পেমেন্টের তথ্য জমা দিন</h3>'
+    + '<label>কোন হিসাবের জমা</label><select id="pay_member">'+mine.map(function(m){ return '<option value="'+m.id+'">'+esc(m.name)+' ('+m.id+')</option>'; }).join("")+'</select>'
+    + '<label>মাধ্যম</label><select id="pay_method">'+PAY_METHODS.map(function(x){ return '<option>'+x+'</option>'; }).join("")+'</select>'
+    + '<label>যে নম্বর/অ্যাকাউন্ট থেকে পাঠিয়েছেন</label><input id="pay_sender" placeholder="যেমন: 01XXXXXXXXX">'
+    + '<label>TrxID / রেফারেন্স নম্বর</label><input id="pay_trx" placeholder="বিকাশ/ব্যাংকের TrxID বা রেফারেন্স">'
+    + '<label>পরিমাণ (টাকা)</label><input id="pay_amount" type="number" value="'+(((S.data.settings || {}).unitPrice) || 1000)+'">'
+    + '<label>মাস</label><input id="pay_month" value="'+currentBnMonth()+'">'
+    + '<label>স্ক্রিনশট (ঐচ্ছিক)</label><input id="pay_shot" type="file" accept="image/*" onchange="onPayShotPick(this)"><div id="pay_shot_name" class="muted"></div>'
+    + '<label>নোট (ঐচ্ছিক)</label><input id="pay_note" placeholder="">'
+    + '<div style="height:10px"></div><button class="btn btn-primary" style="width:100%" onclick="submitPayment()">জমা দিন</button></div>';
+  var subs = paySubs();
+  h += '<div class="card"><h3><span class="ic">📋</span>আমার পেমেন্ট আবেদনসমূহ</h3>';
+  if (!subs.length) h += emptyState("🧾", "এখনো কোনো আবেদন জমা দেননি");
+  subs.forEach(function(s){ h += paySubRow(s); });
+  h += '</div>';
+  return h + '</div>';
+}
+function onPayShotPick(input){
+  var f = input.files && input.files[0]; if (!f) return;
+  var rd = new FileReader();
+  rd.onload = function(){
+    var im = new Image();
+    im.onload = function(){
+      var MAXW = 1100, sc = Math.min(1, MAXW / im.width), w = Math.max(1, Math.round(im.width * sc)), hg = Math.max(1, Math.round(im.height * sc));
+      var cv = document.createElement("canvas"); cv.width = w; cv.height = hg;
+      cv.getContext("2d").drawImage(im, 0, 0, w, hg);
+      var url = cv.toDataURL("image/jpeg", 0.82);
+      if (url.length > 2800000) url = cv.toDataURL("image/jpeg", 0.6);
+      payShotData = url;
+      var nm = $("pay_shot_name"); if (nm) nm.textContent = "✓ স্ক্রিনশট যুক্ত হয়েছে (" + f.name + ")";
+    };
+    im.onerror = function(){ msg("ছবিটি পড়া যায়নি — অন্য ছবি বেছে নিন"); };
+    im.src = rd.result;
+  };
+  rd.readAsDataURL(f);
+}
+async function submitPayment(){
+  var payload = { memberId: val("pay_member"), method: val("pay_method"), senderNo: val("pay_sender"), trxId: val("pay_trx"), amount: val("pay_amount"), month: val("pay_month"), note: val("pay_note"), shot: payShotData || "" };
+  if (!payload.senderNo || !payload.trxId || !(+payload.amount > 0)) { msg("প্রেরক নম্বর, TrxID ও পরিমাণ ঠিকভাবে দিন"); return; }
+  try {
+    var r = await api("submitPayment", payload);
+    payShotData = "";
+    msg((r && r.message) || "জমা হয়েছে", "ok");
+    await refresh();
+  } catch(e){ msg(e.message); }
+}
+function payAdminHtml(){
+  var subs = paySubs();
+  var pend = subs.filter(function(s){ return s.status === "pending"; });
+  var h = '<details class="admin-sec"'+(pend.length ? " open" : "")+'><summary>💳 পেমেন্ট আবেদন'+(pend.length ? ' — <span style="color:#b3261e">অপেক্ষমাণ: '+bnNum(pend.length)+'টি</span>' : '')+'</summary>';
+  if (!subs.length) h += '<p class="muted">কোনো পেমেন্ট আবেদন নেই।</p>';
+  pend.forEach(function(s){
+    h += '<div style="border:1px solid #dfe7df; border-radius:12px; padding:10px 12px; margin:8px 0">'
+      + '<b>'+esc(s.personName || "")+'</b> · '+esc(s.memberName || "")+' ('+esc(s.memberId)+')<br>'
+      + '<span class="muted">'+esc(s.method)+' · '+esc(s.month || "")+' · '+esc(fmtDate(s.createdAt))+'<br>TrxID: <b>'+esc(s.trxId)+'</b> · প্রেরক: '+esc(s.senderNo)+(s.note ? '<br>নোট: '+esc(s.note) : '')+(s.shotUrl ? '<br><a href="'+esc(s.shotUrl)+'" target="_blank" rel="noopener">📷 স্ক্রিনশট দেখুন</a>' : '')+'</span>'
+      + '<div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px"><b style="font-size:17px">'+fmt(s.amount)+'</b><span>'
+      + '<button class="btn btn-primary btn-sm" onclick="approvePay(\''+s.id+'\')">✓ অনুমোদন (জমা হবে)</button> '
+      + '<button class="btn btn-sm" onclick="rejectPay(\''+s.id+'\')">✕ বাতিল</button></span></div></div>';
+  });
+  var decided = subs.filter(function(s){ return s.status !== "pending"; }).slice(0, 10);
+  if (decided.length) { h += '<p class="muted" style="margin:10px 0 4px">সাম্প্রতিক নিষ্পত্তি:</p>'; decided.forEach(function(s){ h += paySubRow(s); }); }
+  h += '</details>';
+  return h;
+}
+function approvePay(id){ showConfirm("অনুমোদন দিলে এই টাকা জমা হিসেবে যোগ হবে। TrxID আসল মেসেজ/স্টেটমেন্টে মিলিয়েছেন তো?", "হ্যাঁ, অনুমোদন", function(){ act("approvePaySub", { id: id }, "অনুমোদিত — জমা যোগ হয়েছে"); }); }
+function rejectPay(id){ showConfirm("আবেদনটি বাতিল করবেন?", "হ্যাঁ, বাতিল", function(){ act("rejectPaySub", { id: id }, "আবেদন বাতিল হয়েছে"); }); }
+
 function vAdminPanel(){
   var h = '<div class="card"><h3><span class="ic">🛠️</span>অ্যাডমিন প্যানেল</h3>';
   /* নির্বাচন / ভোট */
   h += electionAdminHtml();
+  /* পেমেন্ট আবেদন */
+  h += payAdminHtml();
   /* জমা এন্ট্রি */
   h += '<details class="admin-sec" open><summary>➕ নতুন জমা এন্ট্রি (ইনভয়েস অটো-তৈরি হবে)</summary>'
     + '<label>সদস্য হিসাব</label><select id="dp_member">'+memberOptions("")+'</select>'
